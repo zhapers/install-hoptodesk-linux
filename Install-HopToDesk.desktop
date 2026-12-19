@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Install HopToDesk
+Comment=Install HopToDesk + terapkan preset config (klik 2x untuk menjalankan)
+Exec=bash -c "sudo bash $HOME/Desktop/install-hoptodesk-linux.sh; echo; echo === SELESAI - tekan Enter untuk tutup jendela ini ===; read"
+Icon=utilities-terminal
+Terminal=true
+Categories=Utility;
+StartupNotify=true

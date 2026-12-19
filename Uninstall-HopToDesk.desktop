@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Uninstall HopToDesk
+Comment=Kembalikan sistem seperti sebelum install HopToDesk (klik 2x untuk menjalankan)
+Exec=bash -c "sudo bash $HOME/Desktop/uninstall-hoptodesk-linux.sh; echo; echo === SELESAI - tekan Enter untuk tutup jendela ini ===; read"
+Icon=edit-delete
+Terminal=true
+Categories=Utility;
+StartupNotify=true
