@@ -6,6 +6,8 @@
 #   - apt purge paket hoptodesk (+ sisa service/cups bila ada)
 #   - hapus config root & user, rekaman, dan entry autostart
 #   - cabut mode paksa headless (video=...) dari GRUB + update-grub
+#   - cabut unit Wake-on-LAN (enable-wakeonlan.service) + matikan WoL NIC
+#   - kembalikan autologin login manager dari backup (.bak) atau cabut kuncinya
 # Hasil akhirnya untuk dipakai sebagai baseline pembanding kondisi awal.
 #
 # Cara pakai (di terminal Linux tujuan, BUKAN dari dalam sesi HopToDesk):
@@ -191,6 +193,58 @@ PYEOF
     fi
 }
 
+restore_boot_helpers() {
+    info "Membalik helper boot: unit Wake-on-LAN + autologin..."
+
+    # Wake-on-LAN: disable unit, hapus file unit, matikan di NIC saat ini
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        run systemctl disable --now enable-wakeonlan.service || true
+    fi
+    run rm -f /etc/systemd/system/enable-wakeonlan.service
+    local iface="" ethtool_path=""
+    iface="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+    ethtool_path="$(command -v ethtool || true)"
+    if [ -n "$iface" ] && [ -n "$ethtool_path" ]; then
+        run "$ethtool_path" -s "$iface" wol d || true
+    fi
+
+    # Autologin: kembalikan dari .bak bila ada, selain itu cabut kuncinya
+    local conf=""
+    if [ -f /etc/gdm3/custom.conf ]; then conf="/etc/gdm3/custom.conf";
+    elif [ -f /etc/gdm/custom.conf ]; then conf="/etc/gdm/custom.conf"; fi
+    if [ -n "$conf" ]; then
+        if [ -f "$conf.bak" ]; then
+            run cp "$conf.bak" "$conf"
+            info "Autologin dikembalikan dari backup: $conf.bak"
+        elif grep -Eq '^[[:space:]]*AutomaticLogin' "$conf" 2>/dev/null; then
+            local dryarg="live"
+            is_on "$DRY_RUN" && dryarg="dry"
+            if python3 - "$conf" "$dryarg" <<'PYEOF'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+dry = len(sys.argv) > 2 and sys.argv[2] == "dry"
+lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+out = [l for l in lines if not l.strip().startswith(("AutomaticLoginEnable=", "AutomaticLogin="))]
+if out != lines:
+    print(f"Kunci autologin dicabut dari {p}")
+    if not dry:
+        p.write_text("\n".join(out) + "\n", encoding="utf-8")
+else:
+    print("Tidak ada kunci autologin yang perlu dicabut.")
+PYEOF
+            then
+                [ "$dryarg" = "dry" ] && info "[dry-run] pencabutan autologin di atas tidak ditulis"
+            else
+                warn "Gagal mencabut autologin dari $conf — periksa manual."
+            fi
+        else
+            info "Autologin memang tidak aktif di $conf — tidak ada yang dikembalikan."
+        fi
+    fi
+}
+
 verify() {
     echo
     info "=== Verifikasi (kondisi sekarang vs baseline awal) ==="
@@ -240,6 +294,24 @@ verify() {
         ok "GRUB: tidak ada mode paksa video="
     fi
 
+    if [ -e /etc/systemd/system/enable-wakeonlan.service ]; then
+        warn "Unit Wake-on-LAN masih ada: /etc/systemd/system/enable-wakeonlan.service"
+    else
+        ok "unit Wake-on-LAN: bersih"
+    fi
+
+    local gdm_conf="" gc
+    for gc in /etc/gdm3/custom.conf /etc/gdm/custom.conf; do
+        [ -f "$gc" ] && gdm_conf="$gc" && break
+    done
+    if [ -n "$gdm_conf" ]; then
+        if grep -Eq '^[[:space:]]*AutomaticLoginEnable[[:space:]]*=[[:space:]]*true' "$gdm_conf" 2>/dev/null; then
+            warn "Autologin masih ON di $gdm_conf"
+        else
+            ok "autologin: tidak aktif ($gdm_conf)"
+        fi
+    fi
+
     info "Status konektor DRM saat ini (pembanding headless):"
     local s
     for s in /sys/class/drm/card*/status; do
@@ -255,6 +327,7 @@ main() {
     purge_package
     cleanup_leftovers
     restore_grub
+    restore_boot_helpers
     verify
 
     echo

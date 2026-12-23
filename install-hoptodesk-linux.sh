@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# install-hoptodesk-linux.sh  (v4)
+# install-hoptodesk-linux.sh  (v5)
 # Install HopToDesk di Ubuntu/Debian/Linux Mint (.deb resmi) + terapkan
 # preset setting SEKALIGUS, tanpa setting manual satu per satu.
 #
@@ -18,6 +18,9 @@
 # v1.46.99 tertanam di ekor file ini (base64, terverifikasi SHA-256 saat diekstrak),
 # config dibuat script di /tmp saat jalan. Tanpa internet pun bisa jalan
 # selama dependensi apt sudah ada di sistem.
+# Auto-boot saat adaptor terhubung adalah setting BIOS (script mendeteksi +
+# melaporkan langkah persisnya); script menyiapkan Wake-on-LAN NIC dan
+# autologin opsional agar mesin langsung siap remote tiap kali menyala.
 #
 # Peringatan: menjalankan CLI `--password` akan me-restart service HopToDesk,
 # jadi jalankan script ini dari terminal/SSH biasa, jangan dari dalam sesi
@@ -67,6 +70,8 @@ HEADLESS_FORCE_MODE="ON"        # paksa satu output HDMI/DP selalu aktif via GRU
 FORCE_CONNECTOR=""              # kosong = deteksi otomatis (prioritas HDMI-A-1, lalu DP-1..3); isi manual contoh: "HDMI-A-1"
 FORCE_RESOLUTION="1920x1080@60" # resolusi+refresh mode paksa
 REBOOT_AFTER_INSTALL="ON"       # tawarkan reboot di akhir script (mode paksa GRUB baru aktif setelah reboot)
+AUTOLOGIN="OFF"                 # login otomatis user utama saat boot — sesi desktop langsung siap remote (risiko: siapa pun yang memegang fisik langsung masuk desktop)
+ENABLE_WOL_NIC="ON"             # aktifkan Wake-on-LAN di NIC agar mesin bisa dinyalakan dari LAN (BIOS S5 WoL juga harus ON)
 # --------------------------------------------------------------------------
 
 DEB_URL="https://dl.hoptodesk.com/hoptodesk.deb"
@@ -517,6 +522,164 @@ PYEOF
     fi
 }
 
+detect_login_user() {
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
+        printf '%s' "$SUDO_USER"
+        return 0
+    fi
+    local u uid
+    while IFS=: read -r u _ uid _ _ _ _; do
+        if [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ]; then
+            printf '%s' "$u"
+            return 0
+        fi
+    done < /etc/passwd
+    return 1
+}
+
+apply_autologin() {
+    is_on "$AUTOLOGIN" || { info "AUTOLOGIN=OFF — login manual seperti biasa (lewati)."; return 0; }
+    local user conf=""
+    user="$(detect_login_user || true)"
+    [ -n "$user" ] || { warn "User login tidak terdeteksi — autologin dilewati."; return 0; }
+    if [ -f /etc/gdm3/custom.conf ]; then
+        conf="/etc/gdm3/custom.conf"
+    elif [ -f /etc/gdm/custom.conf ]; then
+        conf="/etc/gdm/custom.conf"
+    else
+        warn "File konfigurasi login manager tidak ditemukan (/etc/gdm3/custom.conf) — autologin dilewati. Di Ubuntu 26.04 login manager barunya mungkin menyimpan di tempat lain; atur manual bila perlu."
+        return 0
+    fi
+    [ -w "$conf" ] || { warn "$conf tidak bisa ditulis — autologin dilewati."; return 0; }
+    [ -e "$conf.bak" ] || cp "$conf" "$conf.bak" 2>/dev/null || true
+    warn "AUTOLOGIN=ON: siapa pun yang memegang fisik Mini PC langsung masuk desktop tanpa password. Lanjutkan hanya untuk mesin khusus headless di lingkungan tepercaya."
+    info "Mengatur autologin untuk user '$user' di $conf ..."
+    if python3 - "$conf" "$user" <<'PYEOF'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+user = sys.argv[2]
+lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+out = []
+in_daemon = False
+seen_daemon = False
+done_enable = False
+done_user = False
+
+def flush_pending():
+    global done_enable, done_user
+    if not done_enable:
+        out.append("AutomaticLoginEnable=true")
+        done_enable = True
+    if not done_user:
+        out.append(f"AutomaticLogin={user}")
+        done_user = True
+
+for line in lines:
+    s = line.strip()
+    if s.startswith("[") and s.endswith("]"):
+        if in_daemon:
+            flush_pending()
+        in_daemon = (s == "[daemon]")
+        seen_daemon = seen_daemon or in_daemon
+        out.append(line)
+        continue
+    if in_daemon and "=" in s:
+        k = s.split("=", 1)[0].strip()
+        if k == "AutomaticLoginEnable":
+            out.append("AutomaticLoginEnable=true")
+            done_enable = True
+            continue
+        if k == "AutomaticLogin":
+            out.append(f"AutomaticLogin={user}")
+            done_user = True
+            continue
+    out.append(line)
+
+if in_daemon:
+    flush_pending()
+elif not seen_daemon:
+    out += ["", "[daemon]", "AutomaticLoginEnable=true", f"AutomaticLogin={user}"]
+
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+print(f"autologin diatur untuk user {user} di {p}")
+PYEOF
+    then
+        ok "Autologin aktif untuk '$user' (berlaku setelah reboot)."
+    else
+        warn "Gagal mengatur autologin — periksa $conf manual."
+    fi
+}
+
+enable_wol_nic() {
+    is_on "$ENABLE_WOL_NIC" || { info "ENABLE_WOL_NIC=OFF — Wake-on-LAN NIC dilewati."; return 0; }
+    local iface=""
+    iface="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+    [ -n "$iface" ] || { warn "Interface default tidak terdeteksi — Wake-on-LAN dilewati."; return 0; }
+
+    local ethtool_path=""
+    ethtool_path="$(command -v ethtool || true)"
+    if [ -z "$ethtool_path" ]; then
+        info "Menginstall ethtool untuk Wake-on-LAN..."
+        DEBIAN_FRONTEND=noninteractive apt-get install -y ethtool >/dev/null 2>&1 || true
+        ethtool_path="$(command -v ethtool || true)"
+    fi
+    [ -n "$ethtool_path" ] || { warn "ethtool tidak tersedia — Wake-on-LAN dilewati (butuh internet/apt cache untuk install ethtool)."; return 0; }
+
+    info "Mengaktifkan Wake-on-LAN (wol g) di interface $iface, permanen via systemd..."
+    "$ethtool_path" -s "$iface" wol g 2>/dev/null || warn "ethtool gagal langsung — tetap dipasang untuk diterapkan saat boot."
+    cat > /etc/systemd/system/enable-wakeonlan.service <<EOF_WOL
+[Unit]
+Description=Enable Wake-on-LAN on boot
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=$ethtool_path -s $iface wol g
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF_WOL
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable enable-wakeonlan.service >/dev/null 2>&1             && ok "Wake-on-LAN NIC aktif + permanen tiap boot (interface $iface)."             || warn "Gagal enable enable-wakeonlan.service — jalankan manual: sudo systemctl enable enable-wakeonlan.service"
+    else
+        ok "Unit Wake-on-LAN ditulis (systemd tidak aktif sekarang, akan berlaku saat boot systemd)."
+    fi
+    local wol_now=""
+    wol_now="$("$ethtool_path" "$iface" 2>/dev/null | grep -i 'Wake-on' || true)"
+    [ -n "$wol_now" ] && info "Status saat ini: $wol_now"
+    info "Catatan: menyalakan mesin dari jarak jauh lewat WoL juga butuh 'Wake on LAN' aktif di BIOS (seri S5/AC)."
+}
+
+report_ac_boot() {
+    echo
+    info "=== Auto-boot saat adaptor/listrik terhubung ==="
+    local vars=""
+    if [ -d /sys/firmware/efi/efivars ]; then
+        vars="$(ls /sys/firmware/efi/efivars 2>/dev/null | grep -iE 'power|loss|acpower|autopower' | head -5 || true)"
+    fi
+    if [ -n "$vars" ]; then
+        info "Variabel UEFI terkait yang terdeteksi:"
+        printf '%s
+' "$vars" | while IFS= read -r v; do info "  - $v"; done
+    else
+        info "Tidak ditemukan variabel UEFI auto-boot yang bisa diatur dari OS di mesin ini."
+    fi
+    if command -v dmidecode >/dev/null 2>&1; then
+        local bios=""
+        bios="$(dmidecode -s bios-vendor 2>/dev/null) $(dmidecode -s bios-version 2>/dev/null)"
+        [ -n "${bios// }" ] && info "BIOS: $bios"
+    fi
+    warn "Auto-boot saat listrik terhubung adalah setting BIOS — tidak bisa dinyalakan dari OS pada ThinkCentre M710q."
+    info "Set sekali manual: restart → tekan F1 berulang saat logo Lenovo → menu Power → After Power Loss → Power On → F10 (Save and Exit)."
+    info "Setelah itu terverifikasi: cabut adaptor/listrik, colokkan lagi = mesin langsung menyala otomatis, lalu remote seperti biasa."
+    info "Alternatif tanpa menyentuh BIOS: Wake-on-LAN (disiapkan ENABLE_WOL_NIC) — nyalakan mesin dari perangkat lain di LAN yang sama."
+}
+
 verify() {
     echo
     info "=== Verifikasi ==="
@@ -752,19 +915,23 @@ main() {
     apply_toml_patch
     service_enable_start
     apply_headless_force_mode
+    apply_autologin
+    enable_wol_nic
     verify
 
+    report_ac_boot
+
     echo
-    info "Selesai. Ringkasan: mode-pw=$VERIFICATION_METHOD unattended=$(lower "$UNATTENDED_ACCESS") silent-efektif=$(lower "$SILENT_EFFECTIVE") clipboard=$(lower "$ENABLE_CLIPBOARD") file-transfer=$(lower "$ENABLE_FILE_TRANSFER") terminal=$(lower "$ENABLE_TERMINAL") autostart=$(lower "$START_ON_BOOT") headless=$(lower "$HEADLESS_FORCE_MODE")"
+    info "Selesai. Ringkasan: mode-pw=$VERIFICATION_METHOD unattended=$(lower "$UNATTENDED_ACCESS") silent-efektif=$(lower "$SILENT_EFFECTIVE") clipboard=$(lower "$ENABLE_CLIPBOARD") file-transfer=$(lower "$ENABLE_FILE_TRANSFER") terminal=$(lower "$ENABLE_TERMINAL") autostart=$(lower "$START_ON_BOOT") headless=$(lower "$HEADLESS_FORCE_MODE") autologin=$(lower "$AUTOLOGIN") wolnic=$(lower "$ENABLE_WOL_NIC")"
     info "Tips: (1) Di Wayland, prompt share-screen pertama kali mungkin muncul — centang 'Remember this selection'. (2) Matikan Automatic Suspend di Settings > Power GNOME supaya PC tidak tidur."
     if [ "$PASSWORD_FAILED" -ne 0 ]; then
         die "Selesai dengan peringatan: password permanen GAGAL diterapkan — unattended/silent belum bisa dipakai sampai password di-set."
     fi
     ok "Semua langkah selesai."
 
-    if is_on "$HEADLESS_FORCE_MODE" && is_on "$REBOOT_AFTER_INSTALL" && [ -t 0 ]; then
+    if is_on "$REBOOT_AFTER_INSTALL" && [ -t 0 ] && { is_on "$HEADLESS_FORCE_MODE" || is_on "$AUTOLOGIN" || is_on "$ENABLE_WOL_NIC"; }; then
         local rb="N"
-        read -r -p "Reboot sekarang agar mode paksa headless aktif? [y/N] " rb || true
+        read -r -p "Reboot sekarang agar perubahan boot (force display/autologin/WoL) aktif? [y/N] " rb || true
         case "$rb" in
             y|Y|yes|YES)
                 info "Reboot sekarang..."
@@ -774,8 +941,8 @@ main() {
                 info "Reboot ditunda. Mode paksa baru aktif setelah: sudo systemctl reboot -i"
                 ;;
         esac
-    elif is_on "$HEADLESS_FORCE_MODE"; then
-        info "Mode paksa headless baru aktif setelah reboot: sudo systemctl reboot -i"
+    elif is_on "$HEADLESS_FORCE_MODE" || is_on "$AUTOLOGIN" || is_on "$ENABLE_WOL_NIC"; then
+        info "Perubahan boot (force display/autologin/WoL) baru aktif setelah reboot: sudo systemctl reboot -i"
     fi
 }
 

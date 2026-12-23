@@ -37,7 +37,8 @@ bash ~/uninstall-hoptodesk-linux.sh
 ```
 
 Uninstaller membalik semuanya: service dimatikan, paket di-purge, config
-root+user dibersihkan, parameter mode paksa dicabut dari GRUB + `update-grub`.
+root+user dibersihkan, parameter mode paksa dicabut dari GRUB + `update-grub`,
+unit Wake-on-LAN dicabut, dan autologin dikembalikan dari backupnya.
 Tambahkan `--dry-run` untuk melihat rencananya tanpa mengubah apa pun.
 Uninstaller tidak butuh internet untuk bekerja.
 
@@ -50,11 +51,34 @@ Uninstaller tidak butuh internet untuk bekerja.
 - LAN discovery + direct connection ON
 - **Headless force mode ON**: `video=<konektor>:1920x1080@60e` di GRUB
   (konektor terdeteksi otomatis dari `/sys/class/drm`, prioritas HDMI-A-1)
-- Remote printing, Wake-on-LAN, auto-record sesi: OFF
+- Remote printing, Wake-on-LAN (fitur HopToDesk), auto-record sesi: OFF
+- Wake-on-LAN di NIC: **ON** (unit systemd `enable-wakeonlan.service`)
+- Autologin user utama: **OFF** (opt-in; lihat bawah)
 
 Urutan sumber paket `.deb` di script: `LOCAL_DEB` → payload tertanam →
 file `hoptodesk.deb` di folder yang sama → download dari
 `dl.hoptodesk.com` (semua otomatis, checksum payload diverifikasi).
+
+## Auto-boot saat adaptor/listrik terhubung
+
+Boot otomatis ketika listrik kembali itu **setting BIOS** (`After Power Loss`),
+bukan sesuatu yang bisa dinyalakan dari OS — di ThinkCentre M710q tidak ada
+API OS yang andal untuk itu. Yang script lakukan:
+
+1. **Mendeteksi + melaporkan**: mencetak variabel UEFI terkait bila ada dan
+   langkah BIOS persisnya (restart → F1 saat logo Lenovo → **Power → After
+   Power Loss → Power On** → F10).
+2. **Wake-on-LAN di sisi NIC**: mengaktifkan `wol g` permanen via systemd
+   unit, supaya mesin bisa dinyalakan dari perangkat lain di LAN yang sama
+   (tetap butuh WoL seri-S5 aktif di BIOS).
+3. **Autologin opsional** (`AUTOLOGIN="ON"`): sesi desktop langsung jalan saat
+   boot tanpa login manual — cocok untuk mesin headless khusus, dengan risiko
+   siapa pun yang memegang fisik langsung masuk desktop. Backup config login
+   manager disimpan sebagai `custom.conf.bak` dan dikembalikan oleh uninstaller.
+
+Setelah BIOS diset sekali (`Power On` setelah power loss), mencolokkan
+adaptor/listrik = mesin menyala otomatis, dan dengan autostart service +
+autologin, HopToDesk langsung siap dijangkau dari mana pun.
 
 ## Catatan headless (hasil uji ThinkCentre M710q, Intel HD 630, kernel 7.0)
 
