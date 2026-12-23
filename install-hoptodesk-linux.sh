@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# install-hoptodesk-linux.sh  (v5)
+# install-hoptodesk-linux.sh  (v6)
 # Install HopToDesk di Ubuntu/Debian/Linux Mint (.deb resmi) + terapkan
 # preset setting SEKALIGUS, tanpa setting manual satu per satu.
 #
@@ -21,6 +21,8 @@
 # Auto-boot saat adaptor terhubung adalah setting BIOS (script mendeteksi +
 # melaporkan langkah persisnya); script menyiapkan Wake-on-LAN NIC dan
 # autologin opsional agar mesin langsung siap remote tiap kali menyala.
+# Alur klik-install: double-click launcher → password sudo → password
+# HopToDesk sekali ketik → semua otomatis (+ reboot hitung mundur di akhir).
 #
 # Peringatan: menjalankan CLI `--password` akan me-restart service HopToDesk,
 # jadi jalankan script ini dari terminal/SSH biasa, jangan dari dalam sesi
@@ -72,6 +74,8 @@ FORCE_RESOLUTION="1920x1080@60" # resolusi+refresh mode paksa
 REBOOT_AFTER_INSTALL="ON"       # tawarkan reboot di akhir script (mode paksa GRUB baru aktif setelah reboot)
 AUTOLOGIN="OFF"                 # login otomatis user utama saat boot — sesi desktop langsung siap remote (risiko: siapa pun yang memegang fisik langsung masuk desktop)
 ENABLE_WOL_NIC="ON"             # aktifkan Wake-on-LAN di NIC agar mesin bisa dinyalakan dari LAN (BIOS S5 WoL juga harus ON)
+PASSWORD_CONFIRM="OFF"          # OFF = password permanen cukup diketik sekali; ON = ketik dua kali untuk konfirmasi
+AUTO_REBOOT="ON"                # reboot otomatis (hitung mundur 10 dtk, Ctrl+C batal) setelah selesai, tanpa prompt
 # --------------------------------------------------------------------------
 
 DEB_URL="https://dl.hoptodesk.com/hoptodesk.deb"
@@ -80,6 +84,7 @@ WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 HT_BIN="$(command -v hoptodesk 2>/dev/null || echo /usr/bin/hoptodesk)"
 PASSWORD_FAILED=0
+export DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFOLD=1   # apt tidak pernah berhenti menunggu jawaban (alur klik-install)
 
 info() { printf '[info] %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
@@ -210,17 +215,22 @@ prompt_password() {
     while [ "$n" -le 3 ]; do
         read -s -p "Password permanen HopToDesk (min. 6 karakter): " p1 || true
         printf '\n'
-        read -s -p "Ulangi passwordnya: " p2 || true
-        printf '\n'
         if [ "${#p1}" -lt 6 ]; then
             warn "Terlalu pendek, minimal 6 karakter. Coba lagi."
-        elif [ "$p1" != "$p2" ]; then
-            warn "Password tidak sama. Coba lagi."
-        else
-            PERMANENT_PASSWORD="$p1"
-            return 0
+            n=$((n + 1))
+            continue
         fi
-        n=$((n + 1))
+        if is_on "$PASSWORD_CONFIRM"; then
+            read -s -p "Ulangi passwordnya: " p2 || true
+            printf '\n'
+            if [ "$p1" != "$p2" ]; then
+                warn "Password tidak sama. Coba lagi."
+                n=$((n + 1))
+                continue
+            fi
+        fi
+        PERMANENT_PASSWORD="$p1"
+        return 0
     done
     warn "Gagal menginput password 3x — password permanen dilewati."
     return 1
@@ -657,27 +667,63 @@ EOF_WOL
 
 report_ac_boot() {
     echo
-    info "=== Auto-boot saat adaptor/listrik terhubung ==="
+    info "=== Deteksi perangkat + fitur auto-boot AC (Power On After AC Loss) ==="
+    local dmi="/sys/devices/virtual/dmi/id"
+    local vendor="" product="" pver="" biosv="" biosdate=""
+    [ -r "$dmi/sys_vendor" ] && vendor="$(cat "$dmi/sys_vendor" 2>/dev/null)"
+    [ -r "$dmi/product_name" ] && product="$(cat "$dmi/product_name" 2>/dev/null)"
+    [ -r "$dmi/product_version" ] && pver="$(cat "$dmi/product_version" 2>/dev/null)"
+    [ -r "$dmi/bios_vendor" ] && biosv="$(cat "$dmi/bios_vendor" 2>/dev/null)"
+    [ -r "$dmi/bios_version" ] && biosdate="$(cat "$dmi/bios_version" 2>/dev/null)"
+    info "Perangkat terdeteksi: ${vendor:-?} ${product:-?} ${pver:-}"
+    info "BIOS: ${biosv:-?} ${biosdate:-}"
+
     local vars=""
     if [ -d /sys/firmware/efi/efivars ]; then
         vars="$(ls /sys/firmware/efi/efivars 2>/dev/null | grep -iE 'power|loss|acpower|autopower' | head -5 || true)"
     fi
     if [ -n "$vars" ]; then
         info "Variabel UEFI terkait yang terdeteksi:"
-        printf '%s
-' "$vars" | while IFS= read -r v; do info "  - $v"; done
+        printf '%s\n' "$vars" | while IFS= read -r v; do info "  - $v"; done
     else
         info "Tidak ditemukan variabel UEFI auto-boot yang bisa diatur dari OS di mesin ini."
     fi
-    if command -v dmidecode >/dev/null 2>&1; then
-        local bios=""
-        bios="$(dmidecode -s bios-vendor 2>/dev/null) $(dmidecode -s bios-version 2>/dev/null)"
-        [ -n "${bios// }" ] && info "BIOS: $bios"
+
+    local family="lainnya" steps=""
+    case " $vendor $product $pver " in
+        *ThinkCentre*|*ThinkStation*)
+            family="Lenovo ThinkCentre/ThinkStation"
+            steps="restart → tekan F1 berulang saat logo Lenovo → menu Power → After Power Loss → Power On → F10 (Save and Exit)"
+            ;;
+        *OptiPlex*|*Dell*|*Precision*)
+            family="Dell"
+            steps="restart → tekan F2 saat logo Dell → Power → AC Recovery (terbaru: Auto Power On) → Power On → Apply/Save & Exit"
+            ;;
+        *EliteDesk*|*ProDesk*|*HP*)
+            family="HP"
+            steps="restart → tekan Esc lalu F10 saat logo HP → Advanced → Power Management → After Power Failure → Auto Power On → Save"
+            ;;
+        *NUC*|*Intel*)
+            family="Intel NUC"
+            steps="restart → tekan F2 saat logo Intel → Advanced → Power → After Power Failure → Power On → F10"
+            ;;
+        *PN5*|*PN6*|*ASUS*|*ASUSTeK*)
+            family="ASUS Mini PC"
+            steps="restart → tekan Del/F2 saat logo ASUS → Advanced → APM → Restore AC Power Loss → Power On → F10 Save & Exit"
+            ;;
+        *LENOVO*|*Lenovo*)
+            family="Lenovo (model lain)"
+            steps="restart → tekan F1 saat logo Lenovo → menu Power → cari After Power Loss / Power On After Failure → Power On → F10"
+            ;;
+    esac
+
+    if [ "$family" != "lainnya" ]; then
+        ok "Fitur auto-boot AC ADA di BIOS keluarga $family. Set sekali manual: $steps"
+    else
+        warn "Keluarga perangkat tidak dikenali otomatis dari DMI — masuk BIOS (F1/F2/Del/Esc) lalu cari menu Power/APM: 'After Power Loss', 'AC Recovery', 'Restore on AC Power Loss', atau 'Auto Power On' → set Power On."
     fi
-    warn "Auto-boot saat listrik terhubung adalah setting BIOS — tidak bisa dinyalakan dari OS pada ThinkCentre M710q."
-    info "Set sekali manual: restart → tekan F1 berulang saat logo Lenovo → menu Power → After Power Loss → Power On → F10 (Save and Exit)."
-    info "Setelah itu terverifikasi: cabut adaptor/listrik, colokkan lagi = mesin langsung menyala otomatis, lalu remote seperti biasa."
-    info "Alternatif tanpa menyentuh BIOS: Wake-on-LAN (disiapkan ENABLE_WOL_NIC) — nyalakan mesin dari perangkat lain di LAN yang sama."
+    info "Script sengaja TIDAK mengubah setting BIOS dari OS (tidak ada API andal pada model-model ini). Setelah diset sekali di BIOS: cabut listrik/adaptor lalu colokkan lagi = mesin langsung menyala otomatis."
+    info "Alternatif tanpa menyentuh BIOS: Wake-on-LAN (sudah disiapkan ENABLE_WOL_NIC) — nyalakan mesin dari perangkat lain di LAN yang sama."
 }
 
 verify() {
@@ -929,21 +975,35 @@ main() {
     fi
     ok "Semua langkah selesai."
 
-    if is_on "$REBOOT_AFTER_INSTALL" && [ -t 0 ] && { is_on "$HEADLESS_FORCE_MODE" || is_on "$AUTOLOGIN" || is_on "$ENABLE_WOL_NIC"; }; then
-        local rb="N"
-        read -r -p "Reboot sekarang agar perubahan boot (force display/autologin/WoL) aktif? [y/N] " rb || true
-        case "$rb" in
-            y|Y|yes|YES)
-                info "Reboot sekarang..."
-                systemctl reboot -i 2>/dev/null || reboot || warn "Reboot otomatis gagal — jalankan manual: sudo systemctl reboot -i"
-                ;;
-            *)
-                info "Reboot ditunda. Mode paksa baru aktif setelah: sudo systemctl reboot -i"
-                ;;
-        esac
-    elif is_on "$HEADLESS_FORCE_MODE" || is_on "$AUTOLOGIN" || is_on "$ENABLE_WOL_NIC"; then
-        info "Perubahan boot (force display/autologin/WoL) baru aktif setelah reboot: sudo systemctl reboot -i"
+    if is_on "$HEADLESS_FORCE_MODE" || is_on "$AUTOLOGIN" || is_on "$ENABLE_WOL_NIC"; then
+        if is_on "$AUTO_REBOOT"; then
+            info "Reboot otomatis dalam 10 detik agar perubahan boot aktif (tekan Ctrl+C sekarang untuk membatalkan)..."
+            local n=10
+            while [ "$n" -gt 0 ]; do
+                printf '\rReboot dalam %2d detik... (Ctrl+C batal) ' "$n"
+                sleep 1
+                n=$((n - 1))
+            done
+            printf '\n'
+            info "Reboot sekarang..."
+            systemctl reboot -i 2>/dev/null || reboot || warn "Reboot otomatis gagal — jalankan manual: sudo systemctl reboot -i"
+        elif is_on "$REBOOT_AFTER_INSTALL" && [ -t 0 ]; then
+            local rb="N"
+            read -r -p "Reboot sekarang agar perubahan boot aktif? [y/N] " rb || true
+            case "$rb" in
+                y|Y|yes|YES)
+                    info "Reboot sekarang..."
+                    systemctl reboot -i 2>/dev/null || reboot || warn "Reboot otomatis gagal — jalankan manual: sudo systemctl reboot -i"
+                    ;;
+                *)
+                    info "Reboot ditunda. Perubahan boot aktif setelah: sudo systemctl reboot -i"
+                    ;;
+            esac
+        else
+            info "Perubahan boot baru aktif setelah reboot: sudo systemctl reboot -i"
+        fi
     fi
+
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -29,6 +29,19 @@ bisa selama dependensinya terpenuhi.
 Versi tertanam saat ini: **HopToDesk 1.46.99**
 (`sha256 9be6db6d791b374462579d84f9254210e838765053199bc8d45675c66b8045bc`).
 
+## Alur klik-install (disarankan)
+
+Taruh `install-hoptodesk-linux.sh` dan `Install-HopToDesk.desktop` di Desktop
+Ubuntu tujuan, klik kanan file `.desktop` → **Allow Launching** (sekali saja),
+lalu double-click. Sesudahnya tidak ada lagi tanya-jawab selain password:
+
+1. Password sudo Ubuntu (prompt terminal biasa)
+2. Password permanen HopToDesk — **cukup sekali ketik**
+   (`PASSWORD_CONFIRM="OFF"`; set `"ON"` untuk mode ketik-dua-kali)
+3. Semua berjalan otomatis; apt dipaksa non-interaktif (`force-confold`)
+4. Di akhir: **reboot otomatis dengan hitung mundur 10 detik**
+   (`AUTO_REBOOT="ON"`, tekan Ctrl+C untuk membatalkan)
+
 ## Uninstall (kembalikan seperti semula)
 
 ```bash
@@ -54,6 +67,8 @@ Uninstaller tidak butuh internet untuk bekerja.
 - Remote printing, Wake-on-LAN (fitur HopToDesk), auto-record sesi: OFF
 - Wake-on-LAN di NIC: **ON** (unit systemd `enable-wakeonlan.service`)
 - Autologin user utama: **OFF** (opt-in; lihat bawah)
+- Password HopToDesk cukup sekali ketik; reboot akhir otomatis hitung mundur
+  (`PASSWORD_CONFIRM="OFF"`, `AUTO_REBOOT="ON"` — keduanya bisa diubah)
 
 Urutan sumber paket `.deb` di script: `LOCAL_DEB` → payload tertanam →
 file `hoptodesk.deb` di folder yang sama → download dari
@@ -79,6 +94,15 @@ API OS yang andal untuk itu. Yang script lakukan:
 Setelah BIOS diset sekali (`Power On` setelah power loss), mencolokkan
 adaptor/listrik = mesin menyala otomatis, dan dengan autostart service +
 autologin, HopToDesk langsung siap dijangkau dari mana pun.
+
+Deteksi perangkatnya otomatis: script membaca vendor/model/versi BIOS dari
+DMI (`/sys/devices/virtual/dmi/id`) dan mengenali keluarga perangkatnya
+(Lenovo ThinkCentre/ThinkStation, Dell OptiPlex, HP EliteDesk/ProDesk, Intel
+NUC, ASUS PN) untuk mencetak langkah BIOS yang persis per merek — termasuk
+fallback pencarian menu Power/APM untuk model yang tidak dikenali. Script
+sengaja tidak mengubah setting BIOS dari OS karena tidak ada API andal pada
+model-model ini; misinya pada bagian ini adalah mendeteksi dengan benar dan
+menginstruksikan dengan tepat, bukan pura-pura berhasil.
 
 ## Catatan headless (hasil uji ThinkCentre M710q, Intel HD 630, kernel 7.0)
 
